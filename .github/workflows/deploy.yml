@@ -1,0 +1,35 @@
+name: Deploy VPC and RDS to AWS
+
+on:
+  push:
+    branches:
+      - master
+
+# This grants GitHub's runner permission to request a temporary AWS
+# identity for this one run only - nothing is stored between runs.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Get temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::326983586254:role/github-actions-project2-deploy
+          aws-region: eu-west-2
+
+      - name: Deploy the CloudFormation stack
+        run: |
+          aws cloudformation deploy \
+            --template-file vpc.yaml \
+            --stack-name project2-vpc \
+            --parameter-overrides \
+              AvailabilityZone=eu-west-2a \
+              SecondAvailabilityZone=eu-west-2b \
+              DBMasterUserPassword=${{ secrets.DB_MASTER_PASSWORD }}

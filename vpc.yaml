@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  3-Tier Architecture
+  Project 2 - 3-Tier Architecture (Cloud Career Bootcamp)
   Step 1: VPC with one public subnet and one private subnet in a single Availability Zone.
+  Step 2: MySQL RDS instance in the private subnet.
 
 Parameters:
   EnvironmentName:
@@ -27,6 +28,40 @@ Parameters:
   AvailabilityZone:
     Type: AWS::EC2::AvailabilityZone::Name
     Description: Single Availability Zone to deploy both subnets into.
+
+  SecondAvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: >
+      A second Availability Zone, different from AvailabilityZone. AWS requires
+      an RDS DB subnet group to span at least two AZs even when the DB
+      instance itself is Single-AZ, so this is used only to satisfy that
+      requirement - the private app tier still lives in one AZ.
+
+  SecondPrivateSubnetCidr:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: CIDR block for the second private subnet (DB subnet group only).
+
+  DBMasterUsername:
+    Type: String
+    Default: admin
+    Description: Master username for the RDS MySQL instance.
+
+  DBMasterUserPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Master password for the RDS MySQL instance (min 8 characters).
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    Description: Instance class for the RDS MySQL instance.
+
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    Description: Allocated storage (GiB) for the RDS MySQL instance.
 
 Resources:
   VPC:
@@ -109,3 +144,66 @@ Resources:
     Properties:
       SubnetId: !Ref PrivateSubnet
       RouteTableId: !Ref PrivateRouteTable
+
+  # Exists only so the DB subnet group below satisfies AWS's 2-AZ requirement.
+  # The RDS instance itself is still deployed Single-AZ, into AvailabilityZone.
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref SecondPrivateSubnetCidr
+      AvailabilityZone: !Ref SecondAvailabilityZone
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-private-subnet-2'
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub 'Private subnets for ${EnvironmentName} RDS'
+      SubnetIds:
+        - !Ref PrivateSubnet
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-db-subnet-group'
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL access from within the VPC
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: !Ref VpcCidr
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-db-sg'
+
+  DBInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: mysql
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref DBAllocatedStorage
+      MasterUsername: !Ref DBMasterUsername
+      MasterUserPassword: !Ref DBMasterUserPassword
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      AvailabilityZone: !Ref AvailabilityZone
+      MultiAZ: false
+      PubliclyAccessible: false
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-db'
