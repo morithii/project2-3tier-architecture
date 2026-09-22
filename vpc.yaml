@@ -3,6 +3,7 @@ Description: >
   Project 2 - 3-Tier Architecture (Cloud Career Bootcamp)
   Step 1: VPC with one public subnet and one private subnet in a single Availability Zone.
   Step 2: MySQL RDS instance in the private subnet.
+  Step 3: EC2 instance in the public subnet running WordPress, connected to the RDS database.
 
 Parameters:
   EnvironmentName:
@@ -62,6 +63,33 @@ Parameters:
     Type: Number
     Default: 20
     Description: Allocated storage (GiB) for the RDS MySQL instance.
+
+  WordPressDBName:
+    Type: String
+    Default: wordpress
+    Description: Name of the database WordPress will use (created on first boot).
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 key pair to allow SSH access to the WordPress instance.
+
+  EC2InstanceType:
+    Type: String
+    Default: t2.micro
+    Description: Instance type for the WordPress EC2 instance.
+
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64'
+    Description: Latest Amazon Linux 2023 AMI, resolved automatically via SSM.
+
+  SSHLocation:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})'
+    Description: >
+      CIDR range allowed to SSH into the instance. Defaults to anywhere - for
+      real use, restrict this to your own IP (e.g. 203.0.113.5/32).
 
 Resources:
   VPC:
@@ -207,3 +235,69 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub '${EnvironmentName}-db'
+
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from anywhere and SSH from SSHLocation
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SSHLocation
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-web-sg'
+
+  WebServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref EC2InstanceType
+      KeyName: !Ref KeyPairName
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-wordpress'
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #!/bin/bash -xe
+              dnf update -y
+              dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-xml php-mbstring mariadb105 wget
+
+              systemctl enable httpd
+              systemctl start httpd
+
+              # Create the WordPress database on the existing RDS instance
+              mysql -h ${DBEndpoint} -u ${DBMasterUsername} -p${DBMasterUserPassword} \
+                -e "CREATE DATABASE IF NOT EXISTS ${WordPressDBName};"
+
+              # Download and install WordPress
+              cd /var/www/html
+              wget -q https://wordpress.org/latest.tar.gz
+              tar -xzf latest.tar.gz
+              cp -r wordpress/* .
+              rm -rf wordpress latest.tar.gz
+
+              # Point wp-config.php at the RDS database
+              cp wp-config-sample.php wp-config.php
+              sed -i "s/database_name_here/${WordPressDBName}/" wp-config.php
+              sed -i "s/username_here/${DBMasterUsername}/" wp-config.php
+              sed -i "s/password_here/${DBMasterUserPassword}/" wp-config.php
+              sed -i "s/localhost/${DBEndpoint}/" wp-config.php
+
+              chown -R apache:apache /var/www/html
+              systemctl restart httpd
+            - DBEndpoint: !GetAtt DBInstance.Endpoint.Address
+              DBMasterUsername: !Ref DBMasterUsername
+              DBMasterUserPassword: !Ref DBMasterUserPassword
+              WordPressDBName: !Ref WordPressDBName

@@ -33,4 +33,5 @@ jobs:
             --parameter-overrides \
               AvailabilityZone=eu-west-2a \
               SecondAvailabilityZone=eu-west-2b \
-              DBMasterUserPassword=${{ secrets.DB_MASTER_PASSWORD }}
+              DBMasterUserPassword=${{ secrets.DB_MASTER_PASSWORD }} \
+              KeyPairName=${{ secrets.EC2_KEY_PAIR_NAME }}
