@@ -75,7 +75,7 @@ Parameters:
 
   EC2InstanceType:
     Type: String
-    Default: t2.micro
+    Default: t3.micro
     Description: Instance type for the WordPress EC2 instance.
 
   LatestAmiId:
