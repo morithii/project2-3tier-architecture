@@ -492,11 +492,13 @@ Resources:
                 ));
                 EOF
 
-                # Redis object cache. Installed as its own step, isolated with
-                # "|| true", so a package-name hiccup here can never take down
-                # the rest of the site - it would just mean caching silently
-                # stays off rather than the whole deploy failing.
-                dnf install -y php-pecl-redis6 || true
+                # Redis object cache. The PHP redis extension is versioned by
+                # PHP release on this AMI (e.g. php8.2-pecl-redis6), so detect
+                # the installed PHP version first rather than guessing a fixed
+                # package name. Still wrapped in "|| true" as a safety net -
+                # if this ever fails, caching just stays off, nothing else breaks.
+                PHP_VER=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
+                dnf install -y php$PHP_VER-pecl-redis6 || true
 
                 wget -q https://plugins.svn.wordpress.org/redis-cache/trunk/includes/object-cache.php \
                   -O /var/www/html/wp-content/object-cache.php
