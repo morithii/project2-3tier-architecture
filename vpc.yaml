@@ -4,6 +4,7 @@ Description: >
   Step 1: VPC with one public subnet and one private subnet in a single Availability Zone.
   Step 2: MySQL RDS instance in the private subnet.
   Step 3: EC2 instance in the public subnet running WordPress, connected to the RDS database.
+  Step 4: Application Load Balancer and Auto Scaling Group running WordPress across two AZs.
 
 Parameters:
   EnvironmentName:
@@ -91,6 +92,21 @@ Parameters:
       CIDR range allowed to SSH into the instance. Defaults to anywhere - for
       real use, restrict this to your own IP (e.g. 203.0.113.5/32).
 
+  PublicSubnet2Cidr:
+    Type: String
+    Default: 10.0.3.0/24
+    Description: CIDR block for the second public subnet (used by the ALB and ASG).
+
+  AsgMinSize:
+    Type: Number
+    Default: 2
+    Description: Minimum number of WordPress instances the Auto Scaling Group keeps running.
+
+  AsgMaxSize:
+    Type: Number
+    Default: 3
+    Description: Maximum number of WordPress instances the Auto Scaling Group can scale out to.
+
 Resources:
   VPC:
     Type: AWS::EC2::VPC
@@ -157,6 +173,25 @@ Resources:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties:
       SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # Second public subnet, in the second AZ, so the ALB and ASG below can
+  # each span two Availability Zones rather than living in just one.
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2Cidr
+      AvailabilityZone: !Ref SecondAvailabilityZone
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-public-subnet-2'
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
       RouteTableId: !Ref PublicRouteTable
 
   PrivateRouteTable:
@@ -236,16 +271,30 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-db'
 
-  WebServerSecurityGroup:
+  ALBSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow HTTP from anywhere and SSH from SSHLocation
+      GroupDescription: Allow HTTP from anywhere, for the load balancer
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
           CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-alb-sg'
+
+  WebServerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP only from the ALB, and SSH from SSHLocation
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
         - IpProtocol: tcp
           FromPort: 22
           ToPort: 22
@@ -254,50 +303,111 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-web-sg'
 
-  WebServerInstance:
-    Type: AWS::EC2::Instance
+  WebServerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
     Properties:
-      ImageId: !Ref LatestAmiId
-      InstanceType: !Ref EC2InstanceType
-      KeyName: !Ref KeyPairName
-      SubnetId: !Ref PublicSubnet
-      SecurityGroupIds:
-        - !Ref WebServerSecurityGroup
+      LaunchTemplateName: !Sub '${EnvironmentName}-wordpress-lt'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref EC2InstanceType
+        KeyName: !Ref KeyPairName
+        SecurityGroupIds:
+          - !Ref WebServerSecurityGroup
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${EnvironmentName}-wordpress'
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash -xe
+                dnf update -y
+                dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-xml php-mbstring mariadb105 wget
+
+                systemctl enable httpd
+                systemctl start httpd
+
+                # Create the WordPress database on the existing RDS instance
+                mysql -h ${DBEndpoint} -u ${DBMasterUsername} -p${DBMasterUserPassword} \
+                  -e "CREATE DATABASE IF NOT EXISTS ${WordPressDBName};"
+
+                # Download and install WordPress
+                cd /var/www/html
+                wget -q https://wordpress.org/latest.tar.gz
+                tar -xzf latest.tar.gz
+                cp -r wordpress/* .
+                rm -rf wordpress latest.tar.gz
+
+                # Point wp-config.php at the RDS database
+                cp wp-config-sample.php wp-config.php
+                sed -i "s/database_name_here/${WordPressDBName}/" wp-config.php
+                sed -i "s/username_here/${DBMasterUsername}/" wp-config.php
+                sed -i "s/password_here/${DBMasterUserPassword}/" wp-config.php
+                sed -i "s/localhost/${DBEndpoint}/" wp-config.php
+
+                chown -R apache:apache /var/www/html
+                systemctl restart httpd
+              - DBEndpoint: !GetAtt DBInstance.Endpoint.Address
+                DBMasterUsername: !Ref DBMasterUsername
+                DBMasterUserPassword: !Ref DBMasterUserPassword
+                WordPressDBName: !Ref WordPressDBName
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${EnvironmentName}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref PublicSubnet
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-alb'
+
+  WebServerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${EnvironmentName}-wordpress-tg'
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebServerTargetGroup
+
+  WebServerAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub '${EnvironmentName}-wordpress-asg'
+      MinSize: !Ref AsgMinSize
+      MaxSize: !Ref AsgMaxSize
+      DesiredCapacity: !Ref AsgMinSize
+      VPCZoneIdentifier:
+        - !Ref PublicSubnet
+        - !Ref PublicSubnet2
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebServerLaunchTemplate
+        Version: !GetAtt WebServerLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref WebServerTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
       Tags:
         - Key: Name
           Value: !Sub '${EnvironmentName}-wordpress'
-      UserData:
-        Fn::Base64:
-          Fn::Sub:
-            - |
-              #!/bin/bash -xe
-              dnf update -y
-              dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-xml php-mbstring mariadb105 wget
-
-              systemctl enable httpd
-              systemctl start httpd
-
-              # Create the WordPress database on the existing RDS instance
-              mysql -h ${DBEndpoint} -u ${DBMasterUsername} -p${DBMasterUserPassword} \
-                -e "CREATE DATABASE IF NOT EXISTS ${WordPressDBName};"
-
-              # Download and install WordPress
-              cd /var/www/html
-              wget -q https://wordpress.org/latest.tar.gz
-              tar -xzf latest.tar.gz
-              cp -r wordpress/* .
-              rm -rf wordpress latest.tar.gz
-
-              # Point wp-config.php at the RDS database
-              cp wp-config-sample.php wp-config.php
-              sed -i "s/database_name_here/${WordPressDBName}/" wp-config.php
-              sed -i "s/username_here/${DBMasterUsername}/" wp-config.php
-              sed -i "s/password_here/${DBMasterUserPassword}/" wp-config.php
-              sed -i "s/localhost/${DBEndpoint}/" wp-config.php
-
-              chown -R apache:apache /var/www/html
-              systemctl restart httpd
-            - DBEndpoint: !GetAtt DBInstance.Endpoint.Address
-              DBMasterUsername: !Ref DBMasterUsername
-              DBMasterUserPassword: !Ref DBMasterUserPassword
-              WordPressDBName: !Ref WordPressDBName
+          PropagateAtLaunch: true
