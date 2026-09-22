@@ -8,6 +8,8 @@ Description: >
   Step 5: EFS file system, mounted to wp-content/uploads on every WordPress instance.
   Step 6: CloudWatch dashboard showing EC2, RDS and ALB metrics.
   Step 7: RDS read replica in a second AZ; WordPress splits reads/writes via HyperDB.
+  Step 8: ALB locked down to only accept traffic from CloudFront (WAF + CDN live in cloudfront-waf.yaml).
+  Step 9: ElastiCache Redis as a WordPress object cache, reducing load on RDS.
 
 Parameters:
   EnvironmentName:
@@ -109,6 +111,14 @@ Parameters:
     Type: Number
     Default: 3
     Description: Maximum number of WordPress instances the Auto Scaling Group can scale out to.
+
+  CloudFrontPrefixListId:
+    Type: String
+    Description: >
+      ID of the AWS-managed prefix list covering CloudFront's own IP ranges
+      (com.amazonaws.global.cloudfront.origin-facing). Looked up dynamically
+      by the pipeline, since the ID differs per region. Used to ensure the
+      ALB is only reachable through CloudFront, never directly.
 
 Resources:
   VPC:
@@ -255,6 +265,42 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-db-sg'
 
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: !Sub 'Private subnets for ${EnvironmentName} Redis'
+      SubnetIds:
+        - !Ref PrivateSubnet
+        - !Ref PrivateSubnet2
+
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow Redis access only from the WordPress instances
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-redis-sg'
+
+  RedisCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      ClusterName: !Sub '${EnvironmentName}-redis'
+      Engine: redis
+      CacheNodeType: cache.t3.micro
+      NumCacheNodes: 1
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-redis'
+
   DBInstance:
     Type: AWS::RDS::DBInstance
     Properties:
@@ -293,13 +339,13 @@ Resources:
   ALBSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Allow HTTP from anywhere, for the load balancer
+      GroupDescription: Allow HTTP only from CloudFront, not the open internet
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: 0.0.0.0/0
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
       Tags:
         - Key: Name
           Value: !Sub '${EnvironmentName}-alb-sg'
@@ -446,6 +492,17 @@ Resources:
                 ));
                 EOF
 
+                # Redis object cache. Installed as its own step, isolated with
+                # "|| true", so a package-name hiccup here can never take down
+                # the rest of the site - it would just mean caching silently
+                # stays off rather than the whole deploy failing.
+                dnf install -y php-pecl-redis6 || true
+
+                wget -q https://plugins.svn.wordpress.org/redis-cache/trunk/includes/object-cache.php \
+                  -O /var/www/html/wp-content/object-cache.php
+
+                sed -i "s|require_once ABSPATH . 'wp-settings.php';|define('WP_REDIS_HOST', '${RedisEndpoint}');\ndefine('WP_REDIS_PORT', 6379);\ndefine('WP_CACHE', true);\nrequire_once ABSPATH . 'wp-settings.php';|" wp-config.php
+
                 chown -R apache:apache /var/www/html
                 systemctl restart httpd
               - DBEndpoint: !GetAtt DBInstance.Endpoint.Address
@@ -454,6 +511,7 @@ Resources:
                 DBMasterUserPassword: !Ref DBMasterUserPassword
                 WordPressDBName: !Ref WordPressDBName
                 EfsFileSystemId: !Ref EFSFileSystem
+                RedisEndpoint: !GetAtt RedisCluster.RedisEndpoint.Address
 
   ApplicationLoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
