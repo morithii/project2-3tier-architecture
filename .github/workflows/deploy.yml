@@ -23,6 +23,7 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::326983586254:role/github-actions-project2-deploy
           aws-region: eu-west-2
+          role-skip-session-tagging: true
 
       - name: Deploy the CloudFormation stack
         run: |
