@@ -25,6 +25,16 @@ jobs:
           aws-region: eu-west-2
           role-skip-session-tagging: true
 
+      - name: Look up CloudFront's IP-range prefix list
+        id: cfpl
+        run: |
+          ID=$(aws ec2 describe-managed-prefix-lists \
+            --region eu-west-2 \
+            --filters "Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing" \
+            --query "PrefixLists[0].PrefixListId" \
+            --output text)
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+
       - name: Deploy the CloudFormation stack
         run: |
           aws cloudformation deploy \
@@ -34,7 +44,8 @@ jobs:
               AvailabilityZone=eu-west-2a \
               SecondAvailabilityZone=eu-west-2b \
               DBMasterUserPassword=${{ secrets.DB_MASTER_PASSWORD }} \
-              KeyPairName=${{ secrets.EC2_KEY_PAIR_NAME }}
+              KeyPairName=${{ secrets.EC2_KEY_PAIR_NAME }} \
+              CloudFrontPrefixListId=${{ steps.cfpl.outputs.id }}
 
       - name: Get the ALB's DNS name
         id: alb
