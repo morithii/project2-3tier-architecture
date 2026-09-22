@@ -10,6 +10,7 @@ Description: >
   Step 7: RDS read replica in a second AZ; WordPress splits reads/writes via HyperDB.
   Step 8: ALB locked down to only accept traffic from CloudFront (WAF + CDN live in cloudfront-waf.yaml).
   Step 9: ElastiCache Redis as a WordPress object cache, reducing load on RDS.
+  Step 10: AWS Backup plan - daily backups of RDS, EFS and the WordPress instances, 30-day retention.
 
 Parameters:
   EnvironmentName:
@@ -629,3 +630,54 @@ Resources:
           - AsgName: !Ref WebServerAutoScalingGroup
             DbId: !Ref DBInstance
             AlbFullName: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: !Sub '${EnvironmentName}-backup-vault'
+
+  # AWS Backup needs its own role to actually perform backups on your behalf.
+  # Named explicitly so the pipeline's IAM permission can be scoped to only
+  # this one role, rather than IAM management in general.
+  BackupServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-backup-service-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: backup.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores
+
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub '${EnvironmentName}-backup-plan'
+        BackupPlanRule:
+          - RuleName: DailyBackups
+            TargetBackupVault: !Ref BackupVault
+            ScheduleExpression: cron(0 5 * * ? *)
+            Lifecycle:
+              DeleteAfterDays: 30
+
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: !Sub '${EnvironmentName}-backup-selection'
+        IamRoleArn: !GetAtt BackupServiceRole.Arn
+        Resources:
+          - !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:${DBInstance}'
+          - !Sub 'arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:${DBReadReplica}'
+          - !GetAtt EFSFileSystem.Arn
+        ListOfTags:
+          - ConditionType: STRINGEQUALS
+            ConditionKey: 'Name'
+            ConditionValue: !Sub '${EnvironmentName}-wordpress'
