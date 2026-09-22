@@ -7,6 +7,7 @@ Description: >
   Step 4: Application Load Balancer and Auto Scaling Group running WordPress across two AZs.
   Step 5: EFS file system, mounted to wp-content/uploads on every WordPress instance.
   Step 6: CloudWatch dashboard showing EC2, RDS and ALB metrics.
+  Step 7: RDS read replica in a second AZ; WordPress splits reads/writes via HyperDB.
 
 Parameters:
   EnvironmentName:
@@ -273,6 +274,22 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-db'
 
+  # Read-only copy of the primary database, kept in sync automatically by RDS.
+  # Placed in SecondAvailabilityZone so it's physically separate from the
+  # primary - if that AZ has an outage, only the replica is affected.
+  DBReadReplica:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      SourceDBInstanceIdentifier: !Ref DBInstance
+      DBInstanceClass: !Ref DBInstanceClass
+      AvailabilityZone: !Ref SecondAvailabilityZone
+      PubliclyAccessible: false
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-db-read-replica'
+
   ALBSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -397,9 +414,42 @@ Resources:
                 sed -i "s/password_here/${DBMasterUserPassword}/" wp-config.php
                 sed -i "s/localhost/${DBEndpoint}/" wp-config.php
 
+                # HyperDB is WordPress's standard mechanism for splitting reads
+                # and writes across multiple database servers. Dropping db.php
+                # into wp-content is enough - WordPress loads it automatically,
+                # no plugin activation needed.
+                wget -q https://plugins.svn.wordpress.org/hyperdb/trunk/db.php \
+                  -O /var/www/html/wp-content/db.php
+
+                cat > /var/www/html/wp-content/db-config.php << EOF
+                <?php
+                \$wpdb->add_database(array(
+                    'host'     => '${DBEndpoint}',
+                    'user'     => '${DBMasterUsername}',
+                    'password' => '${DBMasterUserPassword}',
+                    'name'     => '${WordPressDBName}',
+                    'write'    => 1,
+                    'read'     => 0,
+                    'dataset'  => 'global',
+                    'timeout'  => 0.2,
+                ));
+
+                \$wpdb->add_database(array(
+                    'host'     => '${DBReadReplicaEndpoint}',
+                    'user'     => '${DBMasterUsername}',
+                    'password' => '${DBMasterUserPassword}',
+                    'name'     => '${WordPressDBName}',
+                    'write'    => 0,
+                    'read'     => 1,
+                    'dataset'  => 'global',
+                    'timeout'  => 0.2,
+                ));
+                EOF
+
                 chown -R apache:apache /var/www/html
                 systemctl restart httpd
               - DBEndpoint: !GetAtt DBInstance.Endpoint.Address
+                DBReadReplicaEndpoint: !GetAtt DBReadReplica.Endpoint.Address
                 DBMasterUsername: !Ref DBMasterUsername
                 DBMasterUserPassword: !Ref DBMasterUserPassword
                 WordPressDBName: !Ref WordPressDBName
