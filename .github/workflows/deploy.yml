@@ -40,6 +40,7 @@ jobs:
           aws cloudformation deploy \
             --template-file vpc.yaml \
             --stack-name project2-vpc \
+            --capabilities CAPABILITY_NAMED_IAM \
             --parameter-overrides \
               AvailabilityZone=eu-west-2a \
               SecondAvailabilityZone=eu-west-2b \
