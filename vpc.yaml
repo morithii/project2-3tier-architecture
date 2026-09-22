@@ -5,6 +5,7 @@ Description: >
   Step 2: MySQL RDS instance in the private subnet.
   Step 3: EC2 instance in the public subnet running WordPress, connected to the RDS database.
   Step 4: Application Load Balancer and Auto Scaling Group running WordPress across two AZs.
+  Step 5: EFS file system, mounted to wp-content/uploads on every WordPress instance.
 
 Parameters:
   EnvironmentName:
@@ -303,6 +304,44 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-web-sg'
 
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow NFS access from the WordPress instances only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-efs-sg'
+
+  EFSFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${EnvironmentName}-efs'
+
+  EFSMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId: !Ref PublicSubnet
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  EFSMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EFSFileSystem
+      SubnetId: !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
   WebServerLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
@@ -324,7 +363,7 @@ Resources:
               - |
                 #!/bin/bash -xe
                 dnf update -y
-                dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-xml php-mbstring mariadb105 wget
+                dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-xml php-mbstring mariadb105 wget amazon-efs-utils
 
                 systemctl enable httpd
                 systemctl start httpd
@@ -340,6 +379,16 @@ Resources:
                 cp -r wordpress/* .
                 rm -rf wordpress latest.tar.gz
 
+                # Mount the shared EFS file system onto wp-content/uploads, so media
+                # uploaded on any instance is visible on all of them. Retry a few
+                # times since the mount target can take a moment to become reachable.
+                mkdir -p /var/www/html/wp-content/uploads
+                for i in $(seq 1 6); do
+                  mount -t efs -o tls ${EfsFileSystemId}:/ /var/www/html/wp-content/uploads && break
+                  sleep 10
+                done
+                echo "${EfsFileSystemId}:/ /var/www/html/wp-content/uploads efs _netdev,tls 0 0" >> /etc/fstab
+
                 # Point wp-config.php at the RDS database
                 cp wp-config-sample.php wp-config.php
                 sed -i "s/database_name_here/${WordPressDBName}/" wp-config.php
@@ -353,6 +402,7 @@ Resources:
                 DBMasterUsername: !Ref DBMasterUsername
                 DBMasterUserPassword: !Ref DBMasterUserPassword
                 WordPressDBName: !Ref WordPressDBName
+                EfsFileSystemId: !Ref EFSFileSystem
 
   ApplicationLoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
@@ -392,6 +442,9 @@ Resources:
 
   WebServerAutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn:
+      - EFSMountTarget1
+      - EFSMountTarget2
     Properties:
       AutoScalingGroupName: !Sub '${EnvironmentName}-wordpress-asg'
       MinSize: !Ref AsgMinSize
