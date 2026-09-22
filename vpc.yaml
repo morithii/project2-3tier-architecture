@@ -6,6 +6,7 @@ Description: >
   Step 3: EC2 instance in the public subnet running WordPress, connected to the RDS database.
   Step 4: Application Load Balancer and Auto Scaling Group running WordPress across two AZs.
   Step 5: EFS file system, mounted to wp-content/uploads on every WordPress instance.
+  Step 6: CloudWatch dashboard showing EC2, RDS and ALB metrics.
 
 Parameters:
   EnvironmentName:
@@ -464,3 +465,57 @@ Resources:
         - Key: Name
           Value: !Sub '${EnvironmentName}-wordpress'
           PropagateAtLaunch: true
+
+  MonitoringDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${EnvironmentName}-dashboard'
+      DashboardBody:
+        Fn::Sub:
+          - |
+            {
+              "widgets": [
+                {
+                  "type": "metric",
+                  "x": 0, "y": 0, "width": 8, "height": 6,
+                  "properties": {
+                    "title": "EC2 CPUUtilization",
+                    "region": "${AWS::Region}",
+                    "period": 300,
+                    "stat": "Average",
+                    "metrics": [
+                      [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${AsgName}" ]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 8, "y": 0, "width": 8, "height": 6,
+                  "properties": {
+                    "title": "RDS CPUUtilization",
+                    "region": "${AWS::Region}",
+                    "period": 300,
+                    "stat": "Average",
+                    "metrics": [
+                      [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DbId}" ]
+                    ]
+                  }
+                },
+                {
+                  "type": "metric",
+                  "x": 16, "y": 0, "width": 8, "height": 6,
+                  "properties": {
+                    "title": "ALB RequestCount",
+                    "region": "${AWS::Region}",
+                    "period": 300,
+                    "stat": "Sum",
+                    "metrics": [
+                      [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${AlbFullName}" ]
+                    ]
+                  }
+                }
+              ]
+            }
+          - AsgName: !Ref WebServerAutoScalingGroup
+            DbId: !Ref DBInstance
+            AlbFullName: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
